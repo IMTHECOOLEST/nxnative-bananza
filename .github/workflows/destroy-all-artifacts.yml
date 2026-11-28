@@ -1,0 +1,48 @@
+name: destroy-all-artifacts
+
+# Permanently deletes all GitHub Actions artifacts across the entire repository.
+# Run manually from Actions > destroy-all-artifacts > Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type DESTROY to permanently delete all repository artifacts"
+        required: true
+        type: string
+
+permissions:
+  actions: write
+
+jobs:
+  destroy:
+    name: Destroy All Repository Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify confirmation
+        run: |
+          if [ "${{ inputs.confirm }}" != "DESTROY" ]; then
+            echo "::error::Confirmation failed. You must type DESTROY exactly."
+            exit 1
+          fi
+
+      - name: Delete all artifacts in repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/artifacts" --jq '.artifacts[].id')
+
+          if [ -z "$ids" ]; then
+            echo "No artifacts found in ${GITHUB_REPOSITORY}."
+            exit 0
+          fi
+
+          count=0
+          for id in $ids; do
+            echo "Deleting artifact ID: $id"
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}"
+            count=$((count + 1))
+          done
+
+          echo "Successfully destroyed ${count} artifact(s)."

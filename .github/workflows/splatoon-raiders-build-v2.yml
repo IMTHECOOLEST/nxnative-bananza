@@ -1,0 +1,272 @@
+name: splatoon-raiders-build
+
+# Builds Splatoon Raiders (Switch 2) from an extracted game folder (base/, updates/, dlc/) in a .zip.
+# Store the direct download URL in the repository secret SPLATOON_DUMP_URL (Settings > Secrets and variables > Actions).
+# The finished .ipa is uploaded as-is to the workflow run's artifacts (no zip wrapper, no splitting).
+# Keep this repository PRIVATE so your game build artifacts are never public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      title_id:
+        description: "Title ID (16 hex characters; leave default for Splatoon Raiders)"
+        required: false
+        default: "040093C01F2E4000"
+        type: string
+      build_mac_app:
+        description: "Also build the Mac app after the IPA (requires extra disk space)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: splatoon-raiders-build
+  cancel-in-progress: true
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  APP_NAME: SplatoonRaiders
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build Splatoon Raiders iOS IPA (with Disk Prober)
+    runs-on: xcode-27
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check secret, inputs, and initial disk space
+        env:
+          DUMP_URL: ${{ secrets.SPLATOON_DUMP_URL }}
+          TITLE_ID: ${{ inputs.title_id }}
+        run: |
+          set -euo pipefail
+          echo "=== Initial Disk Space ==="
+          df -h / "$RUNNER_TEMP"
+
+          if [ -z "$DUMP_URL" ]; then
+            echo "::error title=Missing secret::Add repository secret SPLATOON_DUMP_URL with the direct URL to your .zip dump."
+            exit 1
+          fi
+
+          tid="$(printf '%s' "$TITLE_ID" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          if [[ ! "$tid" =~ ^[0-9A-F]{16}$ ]]; then
+            echo "::error::title_id must be 16 hex characters (got '$TITLE_ID')"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/splatoon/source" "$RUNNER_TEMP/splatoon/out"
+          {
+            echo "WORK_ROOT=$RUNNER_TEMP/splatoon"
+            echo "GAME=$tid"
+          } >> "$GITHUB_ENV"
+
+      - name: Disk Prober & Cleaner (Reclaim unused runner space)
+        run: |
+          set -euo pipefail
+          echo "=== Probing heavy directories before cleanup ==="
+          du -sh /Applications/Xcode* /Library/Developer/* /Users/runner/* 2>/dev/null || true
+
+          # Remove unused simulator runtimes to free 10-15+ GB
+          xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* 2>/dev/null || true
+
+          # Remove other Xcode versions if multiple exist on the runner
+          for x in /Applications/Xcode_*.app; do
+            if [ "$x" != "/Applications/Xcode_27.2.app" ] && [ -d "$x" ]; then
+              echo "Removing unused Xcode: $x"
+              sudo rm -rf "$x"
+            fi
+          done
+
+          # Clean Homebrew, pip, and system caches
+          brew cleanup --prune=all -s 2>/dev/null || true
+          rm -rf ~/Library/Caches/* ~/.cache/* /tmp/* 2>/dev/null || true
+
+          echo "=== Disk Space After Cleanup ==="
+          df -h / "$RUNNER_TEMP"
+
+      - name: Install build prerequisites
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen zstd glslang
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --cask dotnet-sdk
+          brew cleanup --prune=all -s || true
+          python3 -m pip install --no-cache-dir --break-system-packages \
+            lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'"
+
+          echo "=== Disk Space After Prerequisites ==="
+          df -h "$RUNNER_TEMP"
+
+      - name: Install the Metal toolchain
+        run: |
+          set -euo pipefail
+          if xcrun metal --version >/dev/null 2>&1; then
+            echo "Metal toolchain already installed."
+          else
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+          xcrun metallib --version
+
+      - name: Download, extract, and prune unnecessary files from the 13 GB dump
+        env:
+          DUMP_URL: ${{ secrets.SPLATOON_DUMP_URL }}
+        run: |
+          set -euo pipefail
+          archive="$WORK_ROOT/rom-dump.zip"
+
+          echo "Downloading dump archive..."
+          curl -fsSL --retry 3 --retry-all-errors -o "$archive" "$DUMP_URL"
+          echo "=== Disk Space After Download ==="
+          df -h "$RUNNER_TEMP"
+
+          python3 - "$archive" "$WORK_ROOT/source" <<'PY'
+          from __future__ import annotations
+          import pathlib, sys, zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          dest = pathlib.Path(sys.argv[2])
+
+          if not zipfile.is_zipfile(archive):
+              raise SystemExit("Downloaded file is not a valid .zip archive.")
+
+          dest.mkdir(parents=True, exist_ok=True)
+          base = dest.resolve()
+
+          skip_prefixes = ("__MACOSX/", ".DS_Store")
+          with zipfile.ZipFile(archive) as z:
+              for member in z.infolist():
+                  name = member.filename
+                  if any(name.startswith(p) or f"/{p}" in name for p in skip_prefixes):
+                      continue
+                  target = (dest / name).resolve()
+                  if base != target and base not in target.parents:
+                      raise SystemExit(f"Unsafe path in archive: {name}")
+                  z.extract(member, dest)
+          PY
+
+          # Immediately delete the 13 GB zip to reclaim space
+          rm -f "$archive"
+
+          # Prune leftover metadata, logs, or non-game files inside source/
+          find "$WORK_ROOT/source" \( -name ".DS_Store" -o -name "Thumbs.db" -o -name "*.log" \) -delete
+
+          dump_root="$(python3 - "$WORK_ROOT/source" <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          matches = sorted(p.parents[2] for p in root.rglob('base/exefs/main.npdm') if p.is_file() and '__MACOSX' not in p.parts)
+          if not matches:
+              raise SystemExit('No extracted dump found in zip (expected base/exefs/main.npdm)')
+          print(matches[0])
+          PY
+          )"
+          printf '%s\n' "$dump_root" > "$WORK_ROOT/dump-root.txt"
+          echo "Dump root: $dump_root"
+          echo "=== Disk Space After Extraction & Archive Removal ==="
+          df -h "$RUNNER_TEMP"
+
+      - name: Pack the ROM and purge raw source folder
+        run: |
+          set -euo pipefail
+          dump_root="$(cat "$WORK_ROOT/dump-root.txt")"
+          python3 scripts/pack_dump.py "$dump_root" --work-dir "$WORK_ROOT/work"
+
+          if [ ! -d "$WORK_ROOT/work/extract" ]; then
+            echo "::error::pack_dump.py did not produce $WORK_ROOT/work/extract"
+            exit 1
+          fi
+
+          echo "Purging raw extracted dump files to reclaim ~13 GB..."
+          find "$WORK_ROOT/source" -type f ! -name "main.npdm" -delete
+
+          echo "=== Disk Space After Packing & Raw Source Purge ==="
+          df -h "$RUNNER_TEMP"
+
+      - name: Build the iOS IPA (Metal shaders & Switch 2 Joy-Con CoreBluetooth)
+        run: |
+          set -euo pipefail
+          dump_root="$(cat "$WORK_ROOT/dump-root.txt")"
+          python3 scripts/build_ipa_from_nsp.py "$dump_root" \
+            --platform ios \
+            --title-id "$GAME" \
+            --work-dir "$WORK_ROOT/work" \
+            --out "$WORK_ROOT/out/$APP_NAME.ipa" \
+            --progress lines
+
+          echo "=== Disk Space After IPA Build ==="
+          df -h "$RUNNER_TEMP"
+
+      - name: Purge intermediate work files if Mac build is disabled
+        if: ${{ !inputs.build_mac_app }}
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK_ROOT/work" "$WORK_ROOT/source"
+          echo "=== Disk Space After Work Purge ==="
+          df -h "$RUNNER_TEMP"
+
+      - name: Check the IPA
+        run: |
+          set -euo pipefail
+          python3 - "$WORK_ROOT/out/$APP_NAME.ipa" <<'PY'
+          import sys, zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = z.namelist()
+          apps = sorted({n.split('/')[1] for n in names if n.startswith('Payload/') and n.count('/') >= 2 and n.split('/')[1].endswith('.app')})
+          if not apps:
+              raise SystemExit('the IPA has no Payload/<name>.app')
+          print(f"IPA: {len(names):,} entries, app {', '.join(apps)}")
+          PY
+          ls -lh "$WORK_ROOT/out/$APP_NAME.ipa"
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/splatoon/out/SplatoonRaiders.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Free disk space (the IPA is uploaded)
+        run: |
+          set -euo pipefail
+          rm -f "$WORK_ROOT/out/$APP_NAME.ipa"
+
+      - name: Build the Mac app (optional)
+        if: ${{ inputs.build_mac_app }}
+        run: |
+          set -euo pipefail
+          dump_root="$(cat "$WORK_ROOT/dump-root.txt")"
+          python3 scripts/build_ipa_from_nsp.py "$dump_root" \
+            --platform mac-app \
+            --title-id "$GAME" \
+            --work-dir "$WORK_ROOT/work" \
+            --out "$WORK_ROOT/out/$APP_NAME.app" \
+            --progress lines
+
+          rm -rf "$WORK_ROOT/work" "$WORK_ROOT/source"
+          ditto -c -k --sequesterRsrc --keepParent "$WORK_ROOT/out/$APP_NAME.app" "$WORK_ROOT/out/$APP_NAME-mac-app.zip"
+          rm -rf "$WORK_ROOT/out/$APP_NAME.app"
+          ls -lh "$WORK_ROOT/out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.build_mac_app }}
+        with:
+          name: SplatoonRaiders-mac-app
+          path: ${{ runner.temp }}/splatoon/out/SplatoonRaiders-mac-app.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
